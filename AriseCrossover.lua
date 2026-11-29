@@ -1,7 +1,7 @@
 --[[
     Arise Crossover Hub
     Real Executor | Final Arise / Dragon Monarch Update
-    Nov 2026 rewrite
+    Nov 2026 rewrite v2 — Tween movement + working combat
 ]]
 
 local Players      = game:GetService("Players")
@@ -41,36 +41,13 @@ local S = {
     SpeedValue      = 32,
     TargetRank      = "S",
     OpenKey         = Enum.KeyCode.RightShift,
+    TweenSpeed      = 0.18, -- seconds for movement tween
 }
 
 local RANKS = {
     "E","D","C","B","A","S","SS","G","GM",
     "N","N+","HSR","HSR+","UGM","MR","MR+",
     "GR","GR+","GL","GL+","SM"
-}
-
-local RANK_COLORS = {
-    E   = Color3.fromRGB(160,160,160),
-    D   = Color3.fromRGB(80,200,80),
-    C   = Color3.fromRGB(80,140,255),
-    B   = Color3.fromRGB(180,80,255),
-    A   = Color3.fromRGB(255,200,40),
-    S   = Color3.fromRGB(255,120,30),
-    SS  = Color3.fromRGB(255,60,60),
-    G   = Color3.fromRGB(40,220,255),
-    GM  = Color3.fromRGB(40,255,180),
-    N   = Color3.fromRGB(200,40,255),
-    ["N+"] = Color3.fromRGB(220,80,255),
-    HSR = Color3.fromRGB(255,170,30),
-    ["HSR+"] = Color3.fromRGB(255,190,60),
-    UGM = Color3.fromRGB(60,160,255),
-    MR  = Color3.fromRGB(255,60,120),
-    ["MR+"] = Color3.fromRGB(255,80,140),
-    GR  = Color3.fromRGB(255,210,60),
-    ["GR+"] = Color3.fromRGB(255,225,90),
-    GL  = Color3.fromRGB(160,255,160),
-    ["GL+"] = Color3.fromRGB(180,255,200),
-    SM  = Color3.fromRGB(180,80,255),
 }
 
 -- ═══════════════════════════════════════
@@ -81,8 +58,7 @@ local function cacheRemotes()
     CachedRemotes = {}
     for _, v in ipairs(RS:GetDescendants()) do
         if v:IsA("RemoteEvent") or v:IsA("RemoteFunction") then
-            local n = v.Name:lower()
-            CachedRemotes[n] = v
+            CachedRemotes[v.Name:lower()] = v
         end
     end
 end
@@ -112,10 +88,26 @@ local function getHum()
     return c and c:FindFirstChildOfClass("Humanoid")
 end
 
-local function safeTP(pos)
+-- Smooth tween movement (fast)
+local currentTween
+local function tweenTo(pos)
     local hrp = getHRP()
     if not hrp then return end
-    hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+    if currentTween then
+        pcall(function() currentTween:Cancel() end)
+    end
+    local goal = {CFrame = CFrame.new(pos + Vector3.new(0, 2.5, 0))}
+    local info = TweenInfo.new(S.TweenSpeed, Enum.EasingStyle.Linear)
+    currentTween = TweenService:Create(hrp, info, goal)
+    currentTween:Play()
+    currentTween.Completed:Wait()
+end
+
+-- Instant only when really needed (fallback)
+local function hardTP(pos)
+    local hrp = getHRP()
+    if not hrp then return end
+    hrp.CFrame = CFrame.new(pos + Vector3.new(0, 2.5, 0))
 end
 
 local function isPlayerChar(model)
@@ -128,18 +120,26 @@ end
 local function getAllMobs()
     local mobs = {}
     local char = getChar()
-    local folder = workspace:FindFirstChild("Mobs")
-        or workspace:FindFirstChild("Enemies")
-        or workspace:FindFirstChild("Monsters")
-        or workspace
-
-    for _, v in ipairs(folder:GetDescendants()) do
-        if v:IsA("Model") and v ~= char and not isPlayerChar(v) then
-            local mhrp = v:FindFirstChild("HumanoidRootPart")
-            local mhum = v:FindFirstChildOfClass("Humanoid")
-            if mhrp and mhum and mhum.Health > 0 then
-                table.insert(mobs, v)
+    local roots = {
+        workspace:FindFirstChild("Mobs"),
+        workspace:FindFirstChild("Enemies"),
+        workspace:FindFirstChild("Monsters"),
+        workspace:FindFirstChild("NPCs"),
+        workspace:FindFirstChild("Living"),
+        workspace,
+    }
+    for _, root in ipairs(roots) do
+        if root then
+            for _, v in ipairs(root:GetDescendants()) do
+                if v:IsA("Model") and v ~= char and not isPlayerChar(v) then
+                    local mhrp = v:FindFirstChild("HumanoidRootPart") or v:FindFirstChild("Torso") or v:FindFirstChild("UpperTorso")
+                    local mhum = v:FindFirstChildOfClass("Humanoid")
+                    if mhrp and mhum and mhum.Health > 0 then
+                        table.insert(mobs, {model = v, hrp = mhrp, hum = mhum})
+                    end
+                end
             end
+            if #mobs > 0 then break end
         end
     end
     return mobs
@@ -149,13 +149,10 @@ local function getNearestMob()
     local hrp = getHRP()
     if not hrp then return nil end
     local best, bd = nil, math.huge
-    for _, mob in ipairs(getAllMobs()) do
-        local mhrp = mob:FindFirstChild("HumanoidRootPart")
-        if mhrp then
-            local d = (hrp.Position - mhrp.Position).Magnitude
-            if d < bd then
-                best, bd = mob, d
-            end
+    for _, entry in ipairs(getAllMobs()) do
+        local d = (hrp.Position - entry.hrp.Position).Magnitude
+        if d < bd then
+            best, bd = entry, d
         end
     end
     return best
@@ -194,51 +191,51 @@ local function firePrompt(pr)
     end)
 end
 
-local function attackLoop(timeout)
-    local t0 = tick()
-    while tick() - t0 < (timeout or 12) do
-        local hum = getHum()
-        if not hum or hum.Health <= 0 then break end
-        -- try common attack remotes
-        local atk = getRemote({"attack", "hit", "swing", "combat", "damage"})
-        if atk then
-            pcall(function() atk:FireServer() end)
-        end
-        -- fallback: mouse click via VIM
-        pcall(function()
-            VIM:SendMouseButtonEvent(0, 0, 0, true, game, 0)
-            task.wait(0.05)
-            VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0)
-        end)
-        task.wait(0.12)
+-- Combat helpers
+local function doAttack()
+    -- try remotes first
+    local atk = getRemote({"attack", "hit", "swing", "combat", "damage", "m1", "click"})
+    if atk then
+        pcall(function() atk:FireServer() end)
+        return
     end
+    -- fallback mouse
+    pcall(function()
+        VIM:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+        task.wait(0.04)
+        VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+    end)
 end
 
 local function killNearest(flagKey)
-    local mob = getNearestMob()
-    if not mob then return false end
-    local mhrp = mob:FindFirstChild("HumanoidRootPart")
-    local mhum = mob:FindFirstChildOfClass("Humanoid")
-    if not mhrp or not mhum then return false end
+    local entry = getNearestMob()
+    if not entry then return false end
 
-    safeTP(mhrp.Position)
+    local mhrp, mhum = entry.hrp, entry.hum
+    if not mhrp or not mhum or mhum.Health <= 0 then return false end
+
+    -- tween close
+    tweenTo(mhrp.Position)
+
     local t1 = tick()
-    while mhum.Health > 0 and tick() - t1 < 18 do
+    while mhum.Health > 0 and tick() - t1 < 20 do
         if flagKey and not S[flagKey] then break end
         local hrp = getHRP()
-        if hrp and (hrp.Position - mhrp.Position).Magnitude > 10 then
-            safeTP(mhrp.Position)
+        if not hrp then break end
+        local dist = (hrp.Position - mhrp.Position).Magnitude
+        if dist > 12 then
+            tweenTo(mhrp.Position)
         end
-        attackLoop(0.4)
-        task.wait(0.05)
+        doAttack()
+        task.wait(0.08)
     end
 
     if S.AutoArise and mhum.Health <= 0 then
-        local ar = getRemote({"arise", "awaken", "shadow"})
+        local ar = getRemote({"arise", "awaken", "shadow", "summon"})
         if ar then
-            pcall(function() ar:FireServer(mob) end)
+            pcall(function() ar:FireServer(entry.model) end)
         end
-        task.wait(0.25)
+        task.wait(0.3)
     end
     return true
 end
@@ -248,25 +245,26 @@ end
 -- ═══════════════════════════════════════
 task.spawn(function()
     while true do
-        task.wait(0.15)
+        task.wait(0.12)
         if not S.AutoFarm then continue end
-        killNearest("AutoFarm")
+        local ok = killNearest("AutoFarm")
+        if not ok then task.wait(0.4) end
     end
 end)
 
 task.spawn(function()
     while true do
-        task.wait(4)
+        task.wait(3.5)
         if S.AutoSell then
-            local r = getRemote({"sell", "vender", "sellshadow"})
+            local r = getRemote({"sell", "vender", "sellshadow", "sellall"})
             if r then pcall(function() r:FireServer() end) end
         end
         if S.AutoDestroy then
-            local r = getRemote({"destroy", "sacrifice", "break"})
+            local r = getRemote({"destroy", "sacrifice", "break", "delete"})
             if r then pcall(function() r:FireServer() end) end
         end
         if S.AutoCollectAFK then
-            local r = getRemote({"claim", "collect", "afk", "reward"})
+            local r = getRemote({"claim", "collect", "afk", "reward", "daily"})
             if r then pcall(function() r:FireServer() end) end
         end
         if S.AutoEnchant then
@@ -282,11 +280,11 @@ end)
 
 task.spawn(function()
     while true do
-        task.wait(50)
+        task.wait(45)
         if not S.AntiAFK then continue end
         pcall(function()
             VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-            task.wait(0.05)
+            task.wait(0.06)
             VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
         end)
     end
@@ -295,13 +293,13 @@ end)
 -- Rank Up
 task.spawn(function()
     while true do
-        task.wait(3)
+        task.wait(2.5)
         if not S.AutoRankUp then continue end
-        local pr = findPrompt({"rank", "rankup", "upgrade rank", "rank up"})
+        local pr = findPrompt({"rank", "rankup", "upgrade rank", "rank up", "promote"})
         if pr then
             local pp = pr.Parent
             local pos = pp and (pp:IsA("BasePart") and pp.Position or (pp.PrimaryPart and pp.PrimaryPart.Position))
-            if pos then safeTP(pos); task.wait(0.3) end
+            if pos then tweenTo(pos); task.wait(0.25) end
             firePrompt(pr)
         end
     end
@@ -316,117 +314,320 @@ local function setNoclip(state)
         local c = getChar()
         if not c then return end
         for _, p in ipairs(c:GetDescendants()) do
-            if p:IsA("BasePart") then
-                p.CanCollide = false
-            end
+            if p:IsA("BasePart") then p.CanCollide = false end
         end
     end)
 end
 
--- Speed
 RunService.Heartbeat:Connect(function()
     if not S.SpeedHack then return end
     local hum = getHum()
     if hum then hum.WalkSpeed = S.SpeedValue end
 end)
 
--- Dungeon helper
-local function runDungeon(flagKey, enterKws)
-    task.spawn(function()
-        while true do
-            task.wait(1.2)
-            if not S[flagKey] then continue end
+-- ═══════════════════════════════════════
+-- DUNGEON RUNNER (fixed advance logic)
+-- ═══════════════════════════════════════
+local function getPromptPos(pr)
+    if not pr then return nil end
+    local pp = pr.Parent
+    if not pp then return nil end
+    if pp:IsA("BasePart") then return pp.Position end
+    if pp.PrimaryPart then return pp.PrimaryPart.Position end
+    local part = pp:FindFirstChildWhichIsA("BasePart")
+    return part and part.Position
+end
 
-            local pr = findPrompt(enterKws)
-            if pr then
-                local pp = pr.Parent
-                local pos = pp and (pp:IsA("BasePart") and pp.Position or (pp.PrimaryPart and pp.PrimaryPart.Position))
-                if pos then safeTP(pos); task.wait(0.35) end
-                firePrompt(pr)
-                task.wait(2.5)
+local function findAdvancePrompt(ignorePos, minDist)
+    minDist = minDist or 25
+    local keywords = {
+        "next", "advance", "continue", "exit", "door",
+        "portal", "enter", "pass", "open", "sala",
+        "porta", "proximo", "floor", "room", "leave",
+        "next room", "next floor", "avançar", "seguir"
+    }
+    local best, bestDist = nil, math.huge
+    local hrp = getHRP()
+    local myPos = hrp and hrp.Position
+
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("ProximityPrompt") then
+            local a = (v.ActionText or ""):lower()
+            local n = (v.Parent and v.Parent.Name or ""):lower()
+            local match = false
+            for _, kw in ipairs(keywords) do
+                if a:find(kw, 1, true) or n:find(kw, 1, true) then
+                    match = true
+                    break
+                end
             end
-
-            for _ = 1, 80 do
-                if not S[flagKey] then break end
-                local killed = killNearest(flagKey)
-                if not killed then
-                    local adv = findPrompt({
-                        "next", "advance", "continue", "exit", "door",
-                        "portal", "enter", "pass", "open", "sala",
-                        "porta", "proximo", "floor", "room"
-                    })
-                    if adv then
-                        local ap = adv.Parent
-                        local apos = ap and (ap:IsA("BasePart") and ap.Position or (ap.PrimaryPart and ap.PrimaryPart.Position))
-                        if apos then safeTP(apos); task.wait(0.25) end
-                        firePrompt(adv)
+            if match then
+                local pos = getPromptPos(v)
+                if pos then
+                    -- ignore the entry portal we just used
+                    if ignorePos and (pos - ignorePos).Magnitude < minDist then
+                        continue
+                    end
+                    local d = myPos and (pos - myPos).Magnitude or 0
+                    -- prefer closest valid advance prompt that is NOT the entry
+                    if d < bestDist then
+                        best, bestDist = v, d
                     end
                 end
-                task.wait(0.6)
+            end
+        end
+    end
+    return best
+end
+
+local function runDungeon(flagKey, enterKws)
+    task.spawn(function()
+        local lastEntryPos = nil
+        local inside = false
+        local stuckTimer = 0
+
+        while true do
+            task.wait(0.8)
+            if not S[flagKey] then
+                inside = false
+                lastEntryPos = nil
+                stuckTimer = 0
+                continue
+            end
+
+            -- Outside: try to enter
+            if not inside then
+                local pr = findPrompt(enterKws)
+                if pr then
+                    local pos = getPromptPos(pr)
+                    if pos then
+                        lastEntryPos = pos
+                        tweenTo(pos)
+                        task.wait(0.35)
+                        firePrompt(pr)
+                        task.wait(2.5)
+                        inside = true
+                        stuckTimer = 0
+                    end
+                end
+                continue
+            end
+
+            -- Inside: clear room then advance
+            local killed = killNearest(flagKey)
+
+            if not killed then
+                -- no more mobs → look for next portal (ignore entry)
+                local adv = findAdvancePrompt(lastEntryPos, 30)
+                if adv then
+                    local apos = getPromptPos(adv)
+                    if apos then
+                        -- update lastEntry so we don't re-use this portal later
+                        lastEntryPos = apos
+                        tweenTo(apos)
+                        task.wait(0.3)
+                        firePrompt(adv)
+                        task.wait(2.0)
+                        stuckTimer = 0
+                    end
+                else
+                    stuckTimer = stuckTimer + 1
+                    -- if stuck too long, force re-scan without ignore
+                    if stuckTimer > 12 then
+                        local any = findPrompt({
+                            "next", "door", "portal", "exit", "continue",
+                            "sala", "porta", "floor", "room"
+                        })
+                        if any then
+                            local p = getPromptPos(any)
+                            if p then
+                                lastEntryPos = p
+                                tweenTo(p)
+                                task.wait(0.3)
+                                firePrompt(any)
+                                task.wait(2.0)
+                            end
+                        end
+                        stuckTimer = 0
+                    end
+                end
+            else
+                stuckTimer = 0
             end
         end
     end)
 end
 
-runDungeon("AutoDungeon",   {"dungeon", "entrar", "enter dungeon", "gate"})
+runDungeon("AutoDungeon",   {"dungeon", "entrar", "enter dungeon", "gate", "red gate"})
 runDungeon("AutoInfernal",  {"infernal", "castle", "castelo"})
 runDungeon("AutoBloodmoon", {"bloodmoon", "manor", "blood moon"})
 runDungeon("AutoEclipse",   {"eclipse", "court"})
 runDungeon("AutoArquiteto", {"arquiteto", "architect", "heavenly", "detritos"})
 runDungeon("AutoDragon",    {"dragon", "antares", "dragon monarch", "dragon keep", "dragon's domain"})
 
--- Bloodmoon hide
-task.spawn(function()
-    while true do
-        task.wait(0.6)
-        if not S.AutoBloodmoon then continue end
-        local boss = findByName({"countess", "vilao", "monster_boss", "boss_main", "pumpkin"})
-        if boss then
-            local cHum = boss:FindFirstChildOfClass("Humanoid")
-            if cHum and cHum.Health > 0 then
-                local hide = findPrompt({"hide", "esconder", "coffin", "caixao", "closet", "armario"})
-                if hide then
-                    local hp = hide.Parent
-                    local pos = hp and (hp:IsA("BasePart") and hp.Position or (hp.PrimaryPart and hp.PrimaryPart.Position))
-                    if pos then safeTP(pos); task.wait(0.2) end
-                    firePrompt(hide)
-                    task.wait(8)
+-- ═══════════════════════════════════════
+-- BLOODMOON MANOR — Countess hide + Seals
+-- ═══════════════════════════════════════
+local function isCountessHunting()
+    -- Check model names
+    for _, m in ipairs(workspace:GetDescendants()) do
+        if m:IsA("Model") and not isPlayerChar(m) then
+            local n = m.Name:lower()
+            if n:find("countess") or n:find("wesil") or n:find("wessle") or n:find("wesle") then
+                local hum = m:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0 then
+                    return true, m
                 end
             end
         end
+    end
+    -- Also check common billboard / status text
+    for _, v in ipairs(gui:GetDescendants()) do
+        if v:IsA("TextLabel") or v:IsA("TextButton") then
+            local t = (v.Text or ""):lower()
+            if t:find("countess") and (t:find("hunt") or t:find("hide") or t:find("coming") or t:find("nearby")) then
+                return true, nil
+            end
+        end
+    end
+    return false, nil
+end
+
+local function findHideSpot()
+    local kws = {"hide", "esconder", "coffin", "caixao", "closet", "armario", "cabinet", "wardrobe", "hide here"}
+    local best, bestDist = nil, math.huge
+    local hrp = getHRP()
+    local myPos = hrp and hrp.Position
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("ProximityPrompt") then
+            local a = (v.ActionText or ""):lower()
+            local n = (v.Parent and v.Parent.Name or ""):lower()
+            local match = false
+            for _, kw in ipairs(kws) do
+                if a:find(kw, 1, true) or n:find(kw, 1, true) then
+                    match = true
+                    break
+                end
+            end
+            if match then
+                local pos = getPromptPos(v)
+                if pos and myPos then
+                    local d = (pos - myPos).Magnitude
+                    if d < bestDist then
+                        best, bestDist = v, d
+                    end
+                elseif pos then
+                    return v
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function breakBloodSeal()
+    -- Priority: kill Butlers near seals, then interact with seal
+    local sealKws = {"blood seal", "seal", "selo", "bloodseal", "destroy seal", "break seal"}
+    local butlerKws = {"butler", "mordomo", "servant"}
+
+    -- First kill any nearby butler
+    for _, m in ipairs(getAllMobs()) do
+        local n = m.Name:lower()
+        for _, kw in ipairs(butlerKws) do
+            if n:find(kw, 1, true) then
+                local hum = m:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0 then
+                    local root = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                    if root then
+                        tweenTo(root.Position)
+                        -- spam attack until dead or timeout
+                        local t0 = tick()
+                        while hum.Health > 0 and tick() - t0 < 12 and S.AutoBloodmoon do
+                            pcall(function()
+                                local atk = getRemote({"attack", "damage", "hit", "combat"})
+                                if atk then atk:FireServer(m) end
+                            end)
+                            task.wait(0.25)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Then try seal prompt
+    local seal = findPrompt(sealKws)
+    if seal then
+        local pos = getPromptPos(seal)
+        if pos then
+            tweenTo(pos)
+            task.wait(0.25)
+            firePrompt(seal)
+            task.wait(1.2)
+            return true
+        end
+    end
+    return false
+end
+
+-- Main Bloodmoon logic loop (hide priority over everything)
+task.spawn(function()
+    while true do
+        task.wait(0.35)
+        if not S.AutoBloodmoon then continue end
+
+        local hunting, countess = isCountessHunting()
+        if hunting then
+            local hide = findHideSpot()
+            if hide then
+                local pos = getPromptPos(hide)
+                if pos then
+                    -- cancel current tween and hard move if needed
+                    if currentTween then pcall(function() currentTween:Cancel() end) end
+                    hardTP(pos)
+                    task.wait(0.15)
+                    firePrompt(hide)
+                    -- stay hidden for a bit
+                    task.wait(6.5)
+                end
+            end
+            continue -- while hunting, do not farm or advance
+        end
+
+        -- Not hunting → try seals first (doors 13/26/36)
+        breakBloodSeal()
     end
 end)
 
 -- Auto Raid
 task.spawn(function()
     while true do
-        task.wait(2)
+        task.wait(1.8)
         if not S.AutoRaid then continue end
-        local pr = findPrompt({"raid", "worldboss", "kamish", "nightmare", "monarch", "antares"})
+        local pr = findPrompt({"raid", "worldboss", "kamish", "nightmare", "monarch", "antares", "dragon monarch"})
         if pr then
             local pp = pr.Parent
             local pos = pp and (pp:IsA("BasePart") and pp.Position or (pp.PrimaryPart and pp.PrimaryPart.Position))
-            if pos then safeTP(pos); task.wait(0.3) end
+            if pos then tweenTo(pos); task.wait(0.25) end
             firePrompt(pr)
-            task.wait(3)
-            for _ = 1, 40 do
+            task.wait(2.5)
+            for _ = 1, 50 do
                 if not S.AutoRaid then break end
                 killNearest("AutoRaid")
-                task.wait(0.5)
+                task.wait(0.4)
             end
         end
     end
 end)
 
--- Character respawn safety
 lp.CharacterAdded:Connect(function()
-    task.wait(1)
+    task.wait(1.2)
     cacheRemotes()
     if S.Noclip then setNoclip(true) end
 end)
 
 -- ═══════════════════════════════════════
--- UI THEME (clean, dark, no vibecode)
+-- UI
 -- ═══════════════════════════════════════
 local Theme = {
     bg        = Color3.fromRGB(12, 12, 14),
@@ -434,7 +635,6 @@ local Theme = {
     surface2  = Color3.fromRGB(24, 24, 30),
     border    = Color3.fromRGB(36, 36, 44),
     accent    = Color3.fromRGB(140, 90, 255),
-    accentDim = Color3.fromRGB(90, 55, 170),
     text      = Color3.fromRGB(235, 235, 245),
     textMuted = Color3.fromRGB(130, 130, 145),
     success   = Color3.fromRGB(70, 200, 130),
@@ -461,12 +661,11 @@ main.BorderSizePixel = 0
 main.ClipsDescendants = true
 main.Parent = sg
 Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
-
 local stroke = Instance.new("UIStroke", main)
 stroke.Color = Theme.border
 stroke.Thickness = 1
 
--- Top bar
+-- Top
 local top = Instance.new("Frame")
 top.Size = UDim2.new(1, 0, 0, 42)
 top.BackgroundColor3 = Theme.surface
@@ -507,7 +706,6 @@ closeBtn.BorderSizePixel = 0
 closeBtn.AutoButtonColor = false
 closeBtn.Parent = top
 Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
-
 closeBtn.MouseButton1Click:Connect(function()
     main.Visible = false
 end)
@@ -552,7 +750,7 @@ sidePad.PaddingTop = UDim.new(0, 10)
 sidePad.PaddingLeft = UDim.new(0, 8)
 sidePad.PaddingRight = UDim.new(0, 8)
 
--- Content
+-- Content area
 local content = Instance.new("Frame")
 content.Size = UDim2.new(1, -140, 1, -42)
 content.Position = UDim2.new(0, 140, 0, 42)
@@ -562,11 +760,14 @@ content.ClipsDescendants = true
 content.Parent = main
 
 local pages = {}
-local currentPage = nil
+local pageButtons = {}
+local currentPageName = nil
+local animating = false
 
 local function createPage(name)
     local sc = Instance.new("ScrollingFrame")
     sc.Size = UDim2.new(1, 0, 1, 0)
+    sc.Position = UDim2.new(0, 0, 0, 0)
     sc.BackgroundTransparency = 1
     sc.BorderSizePixel = 0
     sc.ScrollBarThickness = 3
@@ -591,10 +792,46 @@ local function createPage(name)
 end
 
 local function switchPage(name)
-    for n, p in pairs(pages) do
-        p.Visible = (n == name)
+    if currentPageName == name or animating then return end
+    animating = true
+
+    local old = currentPageName and pages[currentPageName]
+    local new = pages[name]
+    if not new then animating = false; return end
+
+    -- update sidebar buttons
+    for n, btn in pairs(pageButtons) do
+        if n == name then
+            btn.BackgroundColor3 = Theme.surface2
+            btn.TextColor3 = Theme.text
+        else
+            btn.BackgroundColor3 = Theme.surface
+            btn.TextColor3 = Theme.textMuted
+        end
     end
-    currentPage = name
+
+    if old and old.Visible then
+        -- slide out left
+        local out = TweenService:Create(old, TweenInfo.new(0.16, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Position = UDim2.new(-0.04, 0, 0, 0)
+        })
+        out:Play()
+        out.Completed:Wait()
+        old.Visible = false
+        old.Position = UDim2.new(0, 0, 0, 0)
+    end
+
+    -- slide in from right
+    new.Position = UDim2.new(0.04, 0, 0, 0)
+    new.Visible = true
+    local inn = TweenService:Create(new, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+        Position = UDim2.new(0, 0, 0, 0)
+    })
+    inn:Play()
+    inn.Completed:Wait()
+
+    currentPageName = name
+    animating = false
 end
 
 local function addSideButton(name, order)
@@ -610,16 +847,8 @@ local function addSideButton(name, order)
     btn.LayoutOrder = order
     btn.Parent = side
     Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
-
+    pageButtons[name] = btn
     btn.MouseButton1Click:Connect(function()
-        for _, child in ipairs(side:GetChildren()) do
-            if child:IsA("TextButton") then
-                child.BackgroundColor3 = Theme.surface
-                child.TextColor3 = Theme.textMuted
-            end
-        end
-        btn.BackgroundColor3 = Theme.surface2
-        btn.TextColor3 = Theme.text
         switchPage(name)
     end)
     return btn
@@ -631,7 +860,6 @@ local function section(parent, text, order)
     f.BackgroundTransparency = 1
     f.LayoutOrder = order
     f.Parent = parent
-
     local l = Instance.new("TextLabel")
     l.Size = UDim2.new(1, 0, 1, 0)
     l.BackgroundTransparency = 1
@@ -713,7 +941,6 @@ local function button(parent, label, cb, order)
     btn.LayoutOrder = order
     btn.Parent = parent
     Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
-
     btn.MouseEnter:Connect(function()
         TweenService:Create(btn, TweenInfo.new(0.1), {BackgroundColor3 = Theme.border}):Play()
     end)
@@ -798,7 +1025,7 @@ local function slider(parent, label, minV, maxV, key, order)
 end
 
 -- ═══════════════════════════════════════
--- PAGES
+-- PAGES CONTENT
 -- ═══════════════════════════════════════
 local farmPage = createPage("Farm")
 addSideButton("Farm", 1)
@@ -826,48 +1053,45 @@ toggle(dungPage, "Arquiteto / Heavenly", "AutoArquiteto", 8)
 section(dungPage, "FINAL ARISE", 9)
 toggle(dungPage, "Dragon Monarch / Island 34", "AutoDragon", 10)
 
-local function tpPrompt(kws)
+local function goPrompt(kws)
     local p = findPrompt(kws)
     if not p then return end
     local pp = p.Parent
     local pos = pp and (pp:IsA("BasePart") and pp.Position or (pp.PrimaryPart and pp.PrimaryPart.Position))
-    if pos then safeTP(pos); task.wait(0.3) end
+    if pos then tweenTo(pos); task.wait(0.25) end
     firePrompt(p)
 end
 
 section(dungPage, "QUICK ENTER", 11)
-button(dungPage, "Enter Dungeon", function() tpPrompt({"dungeon", "entrar", "gate"}) end, 12)
-button(dungPage, "Infernal Castle", function() tpPrompt({"infernal", "castle"}) end, 13)
-button(dungPage, "Bloodmoon Manor", function() tpPrompt({"bloodmoon", "manor"}) end, 14)
-button(dungPage, "Eclipse Court", function() tpPrompt({"eclipse", "court"}) end, 15)
-button(dungPage, "Heavenly / Arquiteto", function() tpPrompt({"arquiteto", "heavenly", "architect"}) end, 16)
-button(dungPage, "Dragon Keep / Antares", function() tpPrompt({"dragon", "antares", "dragon keep"}) end, 17)
+button(dungPage, "Enter Dungeon", function() goPrompt({"dungeon", "entrar", "gate"}) end, 12)
+button(dungPage, "Infernal Castle", function() goPrompt({"infernal", "castle"}) end, 13)
+button(dungPage, "Bloodmoon Manor", function() goPrompt({"bloodmoon", "manor"}) end, 14)
+button(dungPage, "Eclipse Court", function() goPrompt({"eclipse", "court"}) end, 15)
+button(dungPage, "Heavenly / Arquiteto", function() goPrompt({"arquiteto", "heavenly", "architect"}) end, 16)
+button(dungPage, "Dragon Keep / Antares", function() goPrompt({"dragon", "antares", "dragon keep"}) end, 17)
 
 local raidPage = createPage("Raid")
 addSideButton("Raid", 3)
 section(raidPage, "RAIDS", 1)
 toggle(raidPage, "Auto Raid", "AutoRaid", 2)
 section(raidPage, "EVENTS", 3)
-button(raidPage, "Nightmare Kamish", function() tpPrompt({"kamish", "nightmare"}) end, 4)
-button(raidPage, "Pumpkin King", function() tpPrompt({"pumpkin", "king"}) end, 5)
-button(raidPage, "Trick or Treat Gate", function() tpPrompt({"trick", "treat", "halloween"}) end, 6)
-button(raidPage, "Dragon Monarch Raid", function() tpPrompt({"dragon monarch", "antares", "final"}) end, 7)
+button(raidPage, "Nightmare Kamish", function() goPrompt({"kamish", "nightmare"}) end, 4)
+button(raidPage, "Pumpkin King", function() goPrompt({"pumpkin", "king"}) end, 5)
+button(raidPage, "Trick or Treat Gate", function() goPrompt({"trick", "treat", "halloween"}) end, 6)
+button(raidPage, "Dragon Monarch Raid", function() goPrompt({"dragon monarch", "antares", "final"}) end, 7)
 
 local tpPage = createPage("Teleport")
 addSideButton("Teleport", 4)
 section(tpPage, "UTILITY", 1)
 button(tpPage, "Nearest Mob", function()
-    local m = getNearestMob()
-    if m then
-        local h = m:FindFirstChild("HumanoidRootPart")
-        if h then safeTP(h.Position) end
-    end
+    local e = getNearestMob()
+    if e then tweenTo(e.hrp.Position) end
 end, 2)
-button(tpPage, "Rank Up NPC", function() tpPrompt({"rank", "rankup"}) end, 3)
-button(tpPage, "Shadow Upgrader", function() tpPrompt({"shadow", "upgrade"}) end, 4)
+button(tpPage, "Rank Up NPC", function() goPrompt({"rank", "rankup"}) end, 3)
+button(tpPage, "Shadow Upgrader", function() goPrompt({"shadow", "upgrade"}) end, 4)
 button(tpPage, "Arquiteto Boss", function()
     local p = findByName({"arquiteto", "architect"})
-    if p then safeTP(p:IsA("BasePart") and p.Position or p:GetPivot().Position) end
+    if p then tweenTo(p:IsA("BasePart") and p.Position or p:GetPivot().Position) end
 end, 5)
 section(tpPage, "ISLANDS", 6)
 
@@ -889,7 +1113,7 @@ for i, isl in ipairs(islands) do
     button(tpPage, isl[1], function()
         local p = findByName(isl[2])
         if p then
-            safeTP(p:IsA("BasePart") and p.Position or p:GetPivot().Position)
+            tweenTo(p:IsA("BasePart") and p.Position or p:GetPivot().Position)
         end
     end, 6 + i)
 end
@@ -899,29 +1123,30 @@ addSideButton("Misc", 5)
 section(miscPage, "MOVEMENT", 1)
 toggle(miscPage, "Noclip", "Noclip", 2)
 toggle(miscPage, "Speed Hack", "SpeedHack", 3)
-slider(miscPage, "Speed", 16, 250, "SpeedValue", 4)
-section(miscPage, "TOOLS", 5)
+slider(miscPage, "Walk Speed", 16, 250, "SpeedValue", 4)
+slider(miscPage, "Tween Speed (s)", 0.05, 0.5, "TweenSpeed", 5)
+section(miscPage, "TOOLS", 6)
 button(miscPage, "Rejoin Server", function()
     TS:Teleport(game.PlaceId, lp)
-end, 6)
+end, 7)
 button(miscPage, "Print Remotes", function()
     for _, v in ipairs(RS:GetDescendants()) do
         if v:IsA("RemoteEvent") or v:IsA("RemoteFunction") then
             print("[Remote]", v:GetFullName())
         end
     end
-end, 7)
+end, 8)
 button(miscPage, "Print Prompts", function()
     for _, v in ipairs(workspace:GetDescendants()) do
         if v:IsA("ProximityPrompt") then
             print("[Prompt]", v.Parent and v.Parent.Name, "|", v.ActionText)
         end
     end
-end, 8)
+end, 9)
 button(miscPage, "Refresh Remote Cache", function()
     cacheRemotes()
     print("[Arise] Remotes refreshed")
-end, 9)
+end, 10)
 
 local cfgPage = createPage("Config")
 addSideButton("Config", 6)
@@ -984,7 +1209,7 @@ button(cfgPage, "Disable Auto Execute", function()
     checkAE()
 end, 6)
 
--- Keybind handler
+-- Keybind
 UIS.InputBegan:Connect(function(input, gpe)
     if gpe then return end
     if listening and input.UserInputType == Enum.UserInputType.Keyboard then
@@ -998,14 +1223,6 @@ UIS.InputBegan:Connect(function(input, gpe)
     end
 end)
 
--- Start on Farm
-for _, child in ipairs(side:GetChildren()) do
-    if child:IsA("TextButton") and child.Text == "Farm" then
-        child.BackgroundColor3 = Theme.surface2
-        child.TextColor3 = Theme.text
-        break
-    end
-end
+-- Start
 switchPage("Farm")
-
-print("[Arise Hub] loaded · " .. S.OpenKey.Name .. " to toggle")
+print("[Arise Hub] v2 loaded · " .. S.OpenKey.Name .. " to toggle · Tween movement")
