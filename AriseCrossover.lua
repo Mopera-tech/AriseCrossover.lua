@@ -88,26 +88,64 @@ local function getHum()
     return c and c:FindFirstChildOfClass("Humanoid")
 end
 
--- Smooth tween movement (fast)
+-- Smooth movement (tween + velocity zero + anchor lock)
 local currentTween
 local function tweenTo(pos)
     local hrp = getHRP()
-    if not hrp then return end
+    if not hrp or not pos then return end
+
     if currentTween then
         pcall(function() currentTween:Cancel() end)
+        currentTween = nil
     end
-    local goal = {CFrame = CFrame.new(pos + Vector3.new(0, 2.5, 0))}
-    local info = TweenInfo.new(S.TweenSpeed, Enum.EasingStyle.Linear)
-    currentTween = TweenService:Create(hrp, info, goal)
+
+    -- stop physics interference
+    pcall(function()
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+    end)
+
+    local target = CFrame.new(pos + Vector3.new(0, 2.8, 0))
+    local dist = (hrp.Position - target.Position).Magnitude
+    if dist < 4 then
+        hrp.CFrame = target
+        return
+    end
+
+    -- distance-based duration (fast but stable)
+    local dur = math.clamp(dist / 90, 0.12, 0.55)
+    if S.TweenSpeed and S.TweenSpeed > 0 then
+        dur = math.clamp(S.TweenSpeed + (dist / 180), 0.1, 0.7)
+    end
+
+    local wasAnchored = hrp.Anchored
+    hrp.Anchored = true
+
+    local info = TweenInfo.new(dur, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    currentTween = TweenService:Create(hrp, info, {CFrame = target})
     currentTween:Play()
-    currentTween.Completed:Wait()
+    local ok = pcall(function() currentTween.Completed:Wait() end)
+    currentTween = nil
+    hrp.Anchored = wasAnchored
+
+    -- snap if still far (anti-stuck)
+    if (hrp.Position - target.Position).Magnitude > 6 then
+        hrp.CFrame = target
+    end
 end
 
--- Instant only when really needed (fallback)
 local function hardTP(pos)
     local hrp = getHRP()
-    if not hrp then return end
-    hrp.CFrame = CFrame.new(pos + Vector3.new(0, 2.5, 0))
+    if not hrp or not pos then return end
+    if currentTween then
+        pcall(function() currentTween:Cancel() end)
+        currentTween = nil
+    end
+    pcall(function()
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+    end)
+    hrp.CFrame = CFrame.new(pos + Vector3.new(0, 2.8, 0))
 end
 
 local function isPlayerChar(model)
@@ -290,17 +328,69 @@ task.spawn(function()
     end
 end)
 
--- Rank Up
+local function getPromptPos(pr)
+    if not pr then return nil end
+    local pp = pr.Parent
+    if not pp then return nil end
+    if pp:IsA("BasePart") then return pp.Position end
+    if pp.PrimaryPart then return pp.PrimaryPart.Position end
+    local part = pp:FindFirstChildWhichIsA("BasePart")
+    return part and part.Position
+end
+
+-- Rank Up (prompt + remote + UI button fallback)
 task.spawn(function()
     while true do
-        task.wait(2.5)
+        task.wait(1.8)
         if not S.AutoRankUp then continue end
-        local pr = findPrompt({"rank", "rankup", "upgrade rank", "rank up", "promote"})
+
+        -- 1) ProximityPrompt
+        local pr = findPrompt({
+            "rank", "rankup", "rank up", "upgrade rank", "promote",
+            "ascension", "rank-up", "increase rank", "next rank"
+        })
         if pr then
-            local pp = pr.Parent
-            local pos = pp and (pp:IsA("BasePart") and pp.Position or (pp.PrimaryPart and pp.PrimaryPart.Position))
-            if pos then tweenTo(pos); task.wait(0.25) end
+            local pos = getPromptPos(pr)
+            if pos then
+                tweenTo(pos)
+                task.wait(0.2)
+            end
             firePrompt(pr)
+            task.wait(1.2)
+            continue
+        end
+
+        -- 2) Remote
+        local r = getRemote({
+            "rankup", "rank_up", "upgraderank", "promoterank",
+            "ascension", "rank", "promoter"
+        })
+        if r then
+            pcall(function()
+                if r:IsA("RemoteFunction") then
+                    r:InvokeServer()
+                else
+                    r:FireServer()
+                    r:FireServer(S.TargetRank)
+                    r:FireServer("RankUp")
+                end
+            end)
+            task.wait(1.0)
+            continue
+        end
+
+        -- 3) UI button inside PlayerGui
+        for _, v in ipairs(gui:GetDescendants()) do
+            if (v:IsA("TextButton") or v:IsA("ImageButton")) then
+                local t = ((v.Text or "") .. " " .. v.Name):lower()
+                if t:find("rank") and (t:find("up") or t:find("upgrade") or t:find("promote") or t:find("ascend")) then
+                    pcall(function()
+                        firesignal(v.MouseButton1Click)
+                    end)
+                    task.wait(0.8)
+                    break
+                end
+            end
         end
     end
 end)
@@ -328,16 +418,6 @@ end)
 -- ═══════════════════════════════════════
 -- DUNGEON RUNNER (fixed advance logic)
 -- ═══════════════════════════════════════
-local function getPromptPos(pr)
-    if not pr then return nil end
-    local pp = pr.Parent
-    if not pp then return nil end
-    if pp:IsA("BasePart") then return pp.Position end
-    if pp.PrimaryPart then return pp.PrimaryPart.Position end
-    local part = pp:FindFirstChildWhichIsA("BasePart")
-    return part and part.Position
-end
-
 local function findAdvancePrompt(ignorePos, minDist)
     minDist = minDist or 25
     local keywords = {
@@ -380,18 +460,34 @@ local function findAdvancePrompt(ignorePos, minDist)
     return best
 end
 
+local function goToAndFire(pr, useHard)
+    if not pr then return false end
+    local pos = getPromptPos(pr)
+    if pos then
+        if useHard then hardTP(pos) else tweenTo(pos) end
+        task.wait(0.25)
+    end
+    firePrompt(pr)
+    -- fire twice for laggy prompts
+    task.wait(0.15)
+    firePrompt(pr)
+    return true
+end
+
 local function runDungeon(flagKey, enterKws)
     task.spawn(function()
         local lastEntryPos = nil
         local inside = false
         local stuckTimer = 0
+        local enterAttempts = 0
 
         while true do
-            task.wait(0.8)
+            task.wait(0.55)
             if not S[flagKey] then
                 inside = false
                 lastEntryPos = nil
                 stuckTimer = 0
+                enterAttempts = 0
                 continue
             end
 
@@ -402,13 +498,17 @@ local function runDungeon(flagKey, enterKws)
                     local pos = getPromptPos(pr)
                     if pos then
                         lastEntryPos = pos
-                        tweenTo(pos)
-                        task.wait(0.35)
-                        firePrompt(pr)
-                        task.wait(2.5)
+                        -- first tries tween, after fails use hardTP
+                        local useHard = enterAttempts >= 2
+                        goToAndFire(pr, useHard)
+                        enterAttempts = enterAttempts + 1
+                        task.wait(2.2)
+                        -- assume entered (game loads dungeon)
                         inside = true
                         stuckTimer = 0
                     end
+                else
+                    enterAttempts = 0
                 end
                 continue
             end
@@ -417,36 +517,28 @@ local function runDungeon(flagKey, enterKws)
             local killed = killNearest(flagKey)
 
             if not killed then
-                -- no more mobs → look for next portal (ignore entry)
-                local adv = findAdvancePrompt(lastEntryPos, 30)
+                local adv = findAdvancePrompt(lastEntryPos, 25)
                 if adv then
                     local apos = getPromptPos(adv)
                     if apos then
-                        -- update lastEntry so we don't re-use this portal later
                         lastEntryPos = apos
-                        tweenTo(apos)
-                        task.wait(0.3)
-                        firePrompt(adv)
-                        task.wait(2.0)
+                        goToAndFire(adv, stuckTimer > 4)
+                        task.wait(1.8)
                         stuckTimer = 0
                     end
                 else
                     stuckTimer = stuckTimer + 1
-                    -- if stuck too long, force re-scan without ignore
-                    if stuckTimer > 12 then
+                    if stuckTimer > 8 then
                         local any = findPrompt({
                             "next", "door", "portal", "exit", "continue",
-                            "sala", "porta", "floor", "room"
+                            "sala", "porta", "floor", "room", "advance",
+                            "leave", "proximo", "avançar"
                         })
                         if any then
                             local p = getPromptPos(any)
-                            if p then
-                                lastEntryPos = p
-                                tweenTo(p)
-                                task.wait(0.3)
-                                firePrompt(any)
-                                task.wait(2.0)
-                            end
+                            if p then lastEntryPos = p end
+                            goToAndFire(any, true)
+                            task.wait(1.8)
                         end
                         stuckTimer = 0
                     end
@@ -630,15 +722,18 @@ end)
 -- UI
 -- ═══════════════════════════════════════
 local Theme = {
-    bg        = Color3.fromRGB(12, 12, 14),
-    surface   = Color3.fromRGB(18, 18, 22),
-    surface2  = Color3.fromRGB(24, 24, 30),
-    border    = Color3.fromRGB(36, 36, 44),
-    accent    = Color3.fromRGB(140, 90, 255),
-    text      = Color3.fromRGB(235, 235, 245),
-    textMuted = Color3.fromRGB(130, 130, 145),
-    success   = Color3.fromRGB(70, 200, 130),
-    danger    = Color3.fromRGB(220, 70, 80),
+    bg        = Color3.fromRGB(10, 10, 13),
+    surface   = Color3.fromRGB(16, 16, 20),
+    surface2  = Color3.fromRGB(22, 22, 28),
+    surface3  = Color3.fromRGB(28, 28, 36),
+    border    = Color3.fromRGB(42, 42, 54),
+    accent    = Color3.fromRGB(148, 96, 255),
+    accent2   = Color3.fromRGB(100, 70, 220),
+    glow      = Color3.fromRGB(180, 140, 255),
+    text      = Color3.fromRGB(242, 242, 250),
+    textMuted = Color3.fromRGB(120, 120, 140),
+    success   = Color3.fromRGB(70, 210, 140),
+    danger    = Color3.fromRGB(230, 70, 90),
     white     = Color3.fromRGB(255, 255, 255),
 }
 
@@ -650,42 +745,72 @@ local sg = Instance.new("ScreenGui")
 sg.Name = "AriseHub"
 sg.ResetOnSpawn = false
 sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+sg.IgnoreGuiInset = true
 sg.Parent = gui
 
 local main = Instance.new("Frame")
 main.Name = "Main"
-main.Size = UDim2.new(0, 720, 0, 460)
-main.Position = UDim2.new(0.5, -360, 0.5, -230)
+main.Size = UDim2.new(0, 740, 0, 480)
+main.Position = UDim2.new(0.5, -370, 0.5, -240)
 main.BackgroundColor3 = Theme.bg
 main.BorderSizePixel = 0
 main.ClipsDescendants = true
 main.Parent = sg
-Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
 local stroke = Instance.new("UIStroke", main)
 stroke.Color = Theme.border
-stroke.Thickness = 1
+stroke.Thickness = 1.2
+stroke.Transparency = 0.15
 
--- Top
+-- soft shadow under panel
+local shadow = Instance.new("ImageLabel")
+shadow.Name = "Shadow"
+shadow.BackgroundTransparency = 1
+shadow.Image = "rbxassetid://5028857084"
+shadow.ImageColor3 = Color3.fromRGB(0, 0, 0)
+shadow.ImageTransparency = 0.45
+shadow.ScaleType = Enum.ScaleType.Slice
+shadow.SliceCenter = Rect.new(24, 24, 276, 276)
+shadow.Size = UDim2.new(1, 40, 1, 40)
+shadow.Position = UDim2.new(0, -20, 0, -16)
+shadow.ZIndex = 0
+shadow.Parent = main
+
+-- Top bar
 local top = Instance.new("Frame")
-top.Size = UDim2.new(1, 0, 0, 42)
+top.Size = UDim2.new(1, 0, 0, 48)
 top.BackgroundColor3 = Theme.surface
 top.BorderSizePixel = 0
 top.Parent = main
 
+-- accent line under top
+local accentLine = Instance.new("Frame")
+accentLine.Size = UDim2.new(1, 0, 0, 2)
+accentLine.Position = UDim2.new(0, 0, 1, -2)
+accentLine.BackgroundColor3 = Theme.accent
+accentLine.BorderSizePixel = 0
+accentLine.Parent = top
+local accentGrad = Instance.new("UIGradient", accentLine)
+accentGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Theme.accent2),
+    ColorSequenceKeypoint.new(0.5, Theme.glow),
+    ColorSequenceKeypoint.new(1, Theme.accent2),
+})
+
 local title = Instance.new("TextLabel")
 title.Size = UDim2.new(0, 200, 1, 0)
-title.Position = UDim2.new(0, 16, 0, 0)
+title.Position = UDim2.new(0, 18, 0, 0)
 title.BackgroundTransparency = 1
 title.Text = "Arise Hub"
 title.TextColor3 = Theme.text
-title.TextSize = 15
-title.Font = Enum.Font.GothamMedium
+title.TextSize = 16
+title.Font = Enum.Font.GothamBold
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = top
 
 local subtitle = Instance.new("TextLabel")
-subtitle.Size = UDim2.new(0, 280, 1, 0)
-subtitle.Position = UDim2.new(0, 110, 0, 0)
+subtitle.Size = UDim2.new(0, 300, 1, 0)
+subtitle.Position = UDim2.new(0, 120, 0, 0)
 subtitle.BackgroundTransparency = 1
 subtitle.Text = "Final Arise  ·  Dragon Monarch"
 subtitle.TextColor3 = Theme.textMuted
@@ -695,19 +820,52 @@ subtitle.TextXAlignment = Enum.TextXAlignment.Left
 subtitle.Parent = top
 
 local closeBtn = Instance.new("TextButton")
-closeBtn.Size = UDim2.new(0, 32, 0, 32)
-closeBtn.Position = UDim2.new(1, -40, 0.5, -16)
+closeBtn.Size = UDim2.new(0, 34, 0, 34)
+closeBtn.Position = UDim2.new(1, -42, 0.5, -17)
 closeBtn.BackgroundColor3 = Theme.surface2
 closeBtn.Text = "×"
 closeBtn.TextColor3 = Theme.textMuted
-closeBtn.TextSize = 18
+closeBtn.TextSize = 20
 closeBtn.Font = Enum.Font.GothamBold
 closeBtn.BorderSizePixel = 0
 closeBtn.AutoButtonColor = false
 closeBtn.Parent = top
-Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 8)
+closeBtn.MouseEnter:Connect(function()
+    TweenService:Create(closeBtn, TweenInfo.new(0.12), {
+        BackgroundColor3 = Theme.danger, TextColor3 = Theme.white
+    }):Play()
+end)
+closeBtn.MouseLeave:Connect(function()
+    TweenService:Create(closeBtn, TweenInfo.new(0.12), {
+        BackgroundColor3 = Theme.surface2, TextColor3 = Theme.textMuted
+    }):Play()
+end)
+
+local function setHubVisible(vis)
+    if vis then
+        main.Visible = true
+        main.Size = UDim2.new(0, 740, 0, 0)
+        main.BackgroundTransparency = 0.4
+        TweenService:Create(main, TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Size = UDim2.new(0, 740, 0, 480),
+            BackgroundTransparency = 0
+        }):Play()
+    else
+        local tw = TweenService:Create(main, TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.In), {
+            Size = UDim2.new(0, 740, 0, 0),
+            BackgroundTransparency = 0.5
+        })
+        tw:Play()
+        tw.Completed:Wait()
+        main.Visible = false
+        main.Size = UDim2.new(0, 740, 0, 480)
+        main.BackgroundTransparency = 0
+    end
+end
+
 closeBtn.MouseButton1Click:Connect(function()
-    main.Visible = false
+    setHubVisible(false)
 end)
 
 -- Drag
@@ -736,24 +894,24 @@ end)
 
 -- Sidebar
 local side = Instance.new("Frame")
-side.Size = UDim2.new(0, 140, 1, -42)
-side.Position = UDim2.new(0, 0, 0, 42)
+side.Size = UDim2.new(0, 148, 1, -48)
+side.Position = UDim2.new(0, 0, 0, 48)
 side.BackgroundColor3 = Theme.surface
 side.BorderSizePixel = 0
 side.Parent = main
 
 local sideLayout = Instance.new("UIListLayout", side)
 sideLayout.SortOrder = Enum.SortOrder.LayoutOrder
-sideLayout.Padding = UDim.new(0, 2)
+sideLayout.Padding = UDim.new(0, 4)
 local sidePad = Instance.new("UIPadding", side)
-sidePad.PaddingTop = UDim.new(0, 10)
-sidePad.PaddingLeft = UDim.new(0, 8)
-sidePad.PaddingRight = UDim.new(0, 8)
+sidePad.PaddingTop = UDim.new(0, 12)
+sidePad.PaddingLeft = UDim.new(0, 10)
+sidePad.PaddingRight = UDim.new(0, 10)
 
 -- Content area
 local content = Instance.new("Frame")
-content.Size = UDim2.new(1, -140, 1, -42)
-content.Position = UDim2.new(0, 140, 0, 42)
+content.Size = UDim2.new(1, -148, 1, -48)
+content.Position = UDim2.new(0, 148, 0, 48)
 content.BackgroundColor3 = Theme.bg
 content.BorderSizePixel = 0
 content.ClipsDescendants = true
@@ -799,21 +957,23 @@ local function switchPage(name)
     local new = pages[name]
     if not new then animating = false; return end
 
-    -- update sidebar buttons
     for n, btn in pairs(pageButtons) do
-        if n == name then
-            btn.BackgroundColor3 = Theme.surface2
-            btn.TextColor3 = Theme.text
-        else
-            btn.BackgroundColor3 = Theme.surface
-            btn.TextColor3 = Theme.textMuted
+        local active = (n == name)
+        TweenService:Create(btn, TweenInfo.new(0.15), {
+            BackgroundColor3 = active and Theme.surface3 or Theme.surface,
+            TextColor3 = active and Theme.text or Theme.textMuted
+        }):Play()
+        local ind = btn:FindFirstChild("ActiveBar")
+        if ind then
+            TweenService:Create(ind, TweenInfo.new(0.15), {
+                BackgroundTransparency = active and 0 or 1
+            }):Play()
         end
     end
 
     if old and old.Visible then
-        -- slide out left
-        local out = TweenService:Create(old, TweenInfo.new(0.16, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
-            Position = UDim2.new(-0.04, 0, 0, 0)
+        local out = TweenService:Create(old, TweenInfo.new(0.14, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Position = UDim2.new(-0.06, 0, 0, 0)
         })
         out:Play()
         out.Completed:Wait()
@@ -821,10 +981,9 @@ local function switchPage(name)
         old.Position = UDim2.new(0, 0, 0, 0)
     end
 
-    -- slide in from right
-    new.Position = UDim2.new(0.04, 0, 0, 0)
+    new.Position = UDim2.new(0.06, 0, 0, 0)
     new.Visible = true
-    local inn = TweenService:Create(new, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+    local inn = TweenService:Create(new, TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
         Position = UDim2.new(0, 0, 0, 0)
     })
     inn:Play()
@@ -836,17 +995,44 @@ end
 
 local function addSideButton(name, order)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, 0, 0, 34)
+    btn.Size = UDim2.new(1, 0, 0, 36)
     btn.BackgroundColor3 = Theme.surface
-    btn.Text = name
+    btn.Text = "  " .. name
     btn.TextColor3 = Theme.textMuted
     btn.TextSize = 13
-    btn.Font = Enum.Font.Gotham
+    btn.Font = Enum.Font.GothamMedium
     btn.BorderSizePixel = 0
     btn.AutoButtonColor = false
     btn.LayoutOrder = order
+    btn.TextXAlignment = Enum.TextXAlignment.Left
     btn.Parent = side
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+    local bar = Instance.new("Frame")
+    bar.Name = "ActiveBar"
+    bar.Size = UDim2.new(0, 3, 0.55, 0)
+    bar.Position = UDim2.new(0, 0, 0.225, 0)
+    bar.BackgroundColor3 = Theme.accent
+    bar.BackgroundTransparency = 1
+    bar.BorderSizePixel = 0
+    bar.Parent = btn
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+
+    btn.MouseEnter:Connect(function()
+        if currentPageName ~= name then
+            TweenService:Create(btn, TweenInfo.new(0.12), {
+                BackgroundColor3 = Theme.surface2
+            }):Play()
+        end
+    end)
+    btn.MouseLeave:Connect(function()
+        if currentPageName ~= name then
+            TweenService:Create(btn, TweenInfo.new(0.12), {
+                BackgroundColor3 = Theme.surface
+            }):Play()
+        end
+    end)
+
     pageButtons[name] = btn
     btn.MouseButton1Click:Connect(function()
         switchPage(name)
@@ -873,16 +1059,16 @@ end
 
 local function toggle(parent, label, key, order)
     local row = Instance.new("Frame")
-    row.Size = UDim2.new(1, 0, 0, 36)
+    row.Size = UDim2.new(1, 0, 0, 38)
     row.BackgroundColor3 = Theme.surface2
     row.BorderSizePixel = 0
     row.LayoutOrder = order
     row.Parent = parent
-    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
 
     local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(1, -56, 1, 0)
-    lbl.Position = UDim2.new(0, 12, 0, 0)
+    lbl.Size = UDim2.new(1, -60, 1, 0)
+    lbl.Position = UDim2.new(0, 14, 0, 0)
     lbl.BackgroundTransparency = 1
     lbl.Text = label
     lbl.TextColor3 = Theme.text
@@ -892,16 +1078,16 @@ local function toggle(parent, label, key, order)
     lbl.Parent = row
 
     local track = Instance.new("Frame")
-    track.Size = UDim2.new(0, 36, 0, 18)
-    track.Position = UDim2.new(1, -46, 0.5, -9)
+    track.Size = UDim2.new(0, 40, 0, 20)
+    track.Position = UDim2.new(1, -52, 0.5, -10)
     track.BackgroundColor3 = Theme.border
     track.BorderSizePixel = 0
     track.Parent = row
     Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
 
     local knob = Instance.new("Frame")
-    knob.Size = UDim2.new(0, 14, 0, 14)
-    knob.Position = UDim2.new(0, 2, 0.5, -7)
+    knob.Size = UDim2.new(0, 16, 0, 16)
+    knob.Position = UDim2.new(0, 2, 0.5, -8)
     knob.BackgroundColor3 = Theme.textMuted
     knob.BorderSizePixel = 0
     knob.Parent = track
@@ -909,11 +1095,11 @@ local function toggle(parent, label, key, order)
 
     local function refresh()
         local on = S[key]
-        TweenService:Create(track, TweenInfo.new(0.12), {
+        TweenService:Create(track, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {
             BackgroundColor3 = on and Theme.accent or Theme.border
         }):Play()
-        TweenService:Create(knob, TweenInfo.new(0.12), {
-            Position = on and UDim2.new(0, 20, 0.5, -7) or UDim2.new(0, 2, 0.5, -7),
+        TweenService:Create(knob, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {
+            Position = on and UDim2.new(0, 22, 0.5, -8) or UDim2.new(0, 2, 0.5, -8),
             BackgroundColor3 = on and Theme.white or Theme.textMuted
         }):Play()
         if key == "Noclip" then setNoclip(on) end
@@ -924,6 +1110,12 @@ local function toggle(parent, label, key, order)
             S[key] = not S[key]
             refresh()
         end
+    end)
+    row.MouseEnter:Connect(function()
+        TweenService:Create(row, TweenInfo.new(0.12), {BackgroundColor3 = Theme.surface3}):Play()
+    end)
+    row.MouseLeave:Connect(function()
+        TweenService:Create(row, TweenInfo.new(0.12), {BackgroundColor3 = Theme.surface2}):Play()
     end)
     refresh()
 end
@@ -1219,10 +1411,14 @@ UIS.InputBegan:Connect(function(input, gpe)
         return
     end
     if input.KeyCode == S.OpenKey then
-        main.Visible = not main.Visible
+        setHubVisible(not main.Visible)
     end
 end)
 
 -- Start
-switchPage("Farm")
-print("[Arise Hub] v2 loaded · " .. S.OpenKey.Name .. " to toggle · Tween movement")
+main.Visible = false
+task.defer(function()
+    setHubVisible(true)
+    switchPage("Farm")
+end)
+print("[Arise Hub] v3 · " .. S.OpenKey.Name .. " · tween fixed · rank/dungeon hardened")
